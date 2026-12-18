@@ -1,0 +1,6 @@
+# Private per-workspace state: kubeconfig, owner token, cached manifests, sandbox HOME/XDG/TMP.
+/.work/
+.DS_Store
+.venv/
+__pycache__/
+*.pyc

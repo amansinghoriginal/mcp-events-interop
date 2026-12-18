@@ -1,0 +1,53 @@
+# Stock nginx, configuration only. Stored in a Kubernetes Secret because it embeds the
+# destination bearer tokens (placeholders are filled by demo.py at deploy time).
+# No MCP logic: TLS termination, exact token check, Authorization stripped, plain proxy.
+# The caller label only says which bearer was presented (who may publish); it does not
+# attest the CloudEvents `source` inside the body. Every broker publisher in this demo
+# (MCP server, Beta adapter, ordinary producer/canary) comes through this one server block.
+worker_processes 1;
+error_log /dev/stderr warn;
+
+events { worker_connections 256; }
+
+http {
+    server_tokens off;
+
+    # Regex maps (~) are case-sensitive; plain-string map keys would be matched
+    # case-insensitively. The auth scheme itself is matched case-insensitively per RFC 9110.
+    map $http_authorization $ce_caller {
+        default                                   "";
+        "~^(?i:bearer) __MCP_DESTINATION_TOKEN__$" "mcp-server";
+        "~^(?i:bearer) __PRODUCER_TOKEN__$"        "ordinary-producer";
+        "~^(?i:bearer) __ADAPTER_TOKEN__$"         "beta-adapter";
+    }
+
+    # Credential-free access log: no Authorization, no signatures, no query string.
+    log_format safe escape=json '{"probe":"$http_x_demo_probe","caller":"$ce_caller",'
+        '"method":"$request_method","uri":"$uri","content_type":"$content_type",'
+        '"status":"$status","upstream_status":"$upstream_status","webhook_id":"$http_webhook_id",'
+        '"ce_type":"$http_ce_type","ce_id":"$http_ce_id"}';
+    access_log /dev/stdout safe;
+
+    client_max_body_size 256k;
+
+    server {
+        listen 8443 ssl;
+        server_name ce-gateway.mcp-ce-demo.svc.cluster.local;
+        ssl_certificate     /etc/ce-gateway/tls/tls.crt;
+        ssl_certificate_key /etc/ce-gateway/tls/tls.key;
+        ssl_protocols TLSv1.2 TLSv1.3;
+
+        location = / {
+            if ($ce_caller = "") { return 401; }
+            if ($request_method != POST) { return 405; }
+            if ($is_args) { return 400; }   # access_token query mode (CE webhook 3.2) not adopted
+            proxy_set_header Authorization "";
+            proxy_set_header X-Demo-Probe "";
+            proxy_http_version 1.1;
+            proxy_redirect off;
+            proxy_pass http://broker-ingress.knative-eventing.svc.cluster.local/mcp-ce-demo/events;
+        }
+
+        location / { return 404; }
+    }
+}

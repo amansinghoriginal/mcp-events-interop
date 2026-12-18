@@ -1,0 +1,281 @@
+# Demo resources. demo.py substitutes __RUN__ (fresh pods per run) and creates the
+# code/CA ConfigMaps and all Secrets separately (secrets never live in this file).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mcp-ce-demo
+  labels: {app.kubernetes.io/part-of: mcp-ce-demo}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: imc-channel, namespace: mcp-ce-demo}
+data:
+  channel-template-spec: |
+    apiVersion: messaging.knative.dev/v1
+    kind: InMemoryChannel
+---
+apiVersion: eventing.knative.dev/v1
+kind: Broker
+metadata:
+  name: events
+  namespace: mcp-ce-demo
+  annotations: {eventing.knative.dev/broker.class: MTChannelBasedBroker}
+spec:
+  config: {apiVersion: v1, kind: ConfigMap, name: imc-channel}
+  delivery: {retry: 2, backoffPolicy: linear, backoffDelay: PT0.2S}
+---
+# Broker ingress admission at the network layer: only the demo gateway pods (which check a
+# publisher bearer) and Knative's own pods in knative-eventing may connect. This is a
+# cluster-trust boundary, not source attestation: any bearer holder may publish any `source`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcp-ce-demo-broker-ingress
+  namespace: knative-eventing
+  labels: {app.kubernetes.io/part-of: mcp-ce-demo}
+spec:
+  podSelector:
+    matchLabels: {eventing.knative.dev/brokerRole: ingress}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: mcp-ce-demo}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: ce-gateway}}
+        - podSelector: {}
+---
+# Ordinary monitoring: the business type only, from any producer (MCP or not).
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata: {name: monitor-business, namespace: mcp-ce-demo}
+spec:
+  broker: events
+  filter:
+    attributes: {type: com.example.incident.created}
+  subscriber:
+    ref: {apiVersion: v1, kind: Service, name: monitor}
+  delivery: {retry: 2, backoffPolicy: linear, backoffDelay: PT0.2S}
+---
+# MCP-aware client: everything from the MCP server's tenant source (business + gap + terminated).
+apiVersion: eventing.knative.dev/v1
+kind: Trigger
+metadata: {name: client-mcp-source, namespace: mcp-ce-demo}
+spec:
+  broker: events
+  filter:
+    attributes: {source: "https://mcp-server.mcp-ce-demo.svc.cluster.local/tenants/acme"}
+  subscriber:
+    ref: {apiVersion: v1, kind: Service, name: client-sink}
+  delivery: {retry: 2, backoffPolicy: linear, backoffDelay: PT0.2S}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mcp-server, namespace: mcp-ce-demo}
+spec:
+  selector: {app.kubernetes.io/name: mcp-server}
+  ports: [{name: https, port: 443, targetPort: 8443}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: beta-adapter, namespace: mcp-ce-demo, labels: {app.kubernetes.io/name: beta-adapter}}
+spec:
+  selector: {app.kubernetes.io/name: beta-adapter}
+  ports: [{name: https, port: 443, targetPort: 8443}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: ce-gateway, namespace: mcp-ce-demo}
+spec:
+  selector: {app.kubernetes.io/name: ce-gateway}
+  ports: [{name: https, port: 443, targetPort: 8443}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: monitor, namespace: mcp-ce-demo}
+spec:
+  selector: {app.kubernetes.io/name: monitor}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: client-sink, namespace: mcp-ce-demo}
+spec:
+  selector: {app.kubernetes.io/name: client-sink}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: mcp-server, namespace: mcp-ce-demo}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app.kubernetes.io/name: mcp-server}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: mcp-server, app.kubernetes.io/part-of: mcp-ce-demo, demo.run: "__RUN__"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: main
+          image: python:3.15.3-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
+          command: [python3, -B, /app/mcp_server.py]
+          env: [{name: PYTHONDONTWRITEBYTECODE, value: "1"}, {name: PYTHONUNBUFFERED, value: "1"}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          ports: [{containerPort: 8443}]
+          readinessProbe: {tcpSocket: {port: 8443}, periodSeconds: 2}
+          resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+          volumeMounts:
+            - {name: code, mountPath: /app, readOnly: true}
+            - {name: ca, mountPath: /etc/demo-ca, readOnly: true}
+            - {name: config, mountPath: /etc/mcp, readOnly: true}
+            - {name: tls, mountPath: /etc/mcp-tls, readOnly: true}
+      volumes:
+        - {name: code, configMap: {name: demo-code}}
+        - {name: ca, configMap: {name: demo-ca}}
+        - {name: config, secret: {secretName: mcp-server-config, defaultMode: 0440}}
+        - {name: tls, secret: {secretName: mcp-server-tls, defaultMode: 0440}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: beta-adapter, namespace: mcp-ce-demo, labels: {app.kubernetes.io/name: beta-adapter}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app.kubernetes.io/name: beta-adapter}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: beta-adapter, app.kubernetes.io/part-of: mcp-ce-demo, demo.run: "__RUN__"}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: main
+          image: python:3.15.3-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
+          command: [python3, -B, /app/beta_adapter.py]
+          env:
+            - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+            - {name: PYTHONUNBUFFERED, value: "1"}
+            - {name: CE_SOURCE, value: "https://mcp-server.mcp-ce-demo.svc.cluster.local/tenants/acme"}
+            - {name: GATEWAY_HOST, value: ce-gateway.mcp-ce-demo.svc.cluster.local}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          ports: [{containerPort: 8443}]
+          readinessProbe: {tcpSocket: {port: 8443}, periodSeconds: 2}
+          resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+          volumeMounts:
+            - {name: code, mountPath: /app, readOnly: true}
+            - {name: whsec, mountPath: /etc/beta-adapter, readOnly: true}
+            - {name: tls, mountPath: /etc/beta-adapter-tls, readOnly: true}
+            - {name: gateway, mountPath: /etc/beta-adapter-gateway, readOnly: true}
+            - {name: ca, mountPath: /etc/demo-ca, readOnly: true}
+      volumes:
+        - {name: code, configMap: {name: demo-code}}
+        - {name: whsec, secret: {secretName: beta-adapter-whsec, defaultMode: 0440}}
+        - {name: tls, secret: {secretName: beta-adapter-tls, defaultMode: 0440}}
+        - {name: gateway, secret: {secretName: beta-adapter-gateway, defaultMode: 0440}}
+        - {name: ca, configMap: {name: demo-ca}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: ce-gateway, namespace: mcp-ce-demo}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app.kubernetes.io/name: ce-gateway}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: ce-gateway, app.kubernetes.io/part-of: mcp-ce-demo, demo.run: "__RUN__"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: nginx
+          image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+          command: [nginx, -c, /etc/ce-gateway/conf/nginx.conf, -g, "daemon off;"]
+          securityContext: {allowPrivilegeEscalation: false}
+          ports: [{containerPort: 8443}]
+          readinessProbe: {tcpSocket: {port: 8443}, periodSeconds: 2}
+          resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+          volumeMounts:
+            - {name: conf, mountPath: /etc/ce-gateway/conf, readOnly: true}
+            - {name: tls, mountPath: /etc/ce-gateway/tls, readOnly: true}
+      volumes:
+        - {name: conf, secret: {secretName: ce-gateway-config, defaultMode: 0400}}
+        - {name: tls, secret: {secretName: ce-gateway-tls, defaultMode: 0400}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: monitor, namespace: mcp-ce-demo}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app.kubernetes.io/name: monitor}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: monitor, app.kubernetes.io/part-of: mcp-ce-demo, demo.run: "__RUN__"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: main
+          image: python:3.15.3-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
+          command: [python3, -B, /app/monitor.py]
+          env: [{name: PYTHONDONTWRITEBYTECODE, value: "1"}, {name: PYTHONUNBUFFERED, value: "1"}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 2}
+          resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+          volumeMounts: [{name: code, mountPath: /app, readOnly: true}]
+      volumes: [{name: code, configMap: {name: demo-code}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: client-sink, namespace: mcp-ce-demo}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app.kubernetes.io/name: client-sink}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: client-sink, app.kubernetes.io/part-of: mcp-ce-demo, demo.run: "__RUN__"}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: main
+          image: python:3.15.3-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
+          command: [python3, -B, /app/client_sink.py]
+          env: [{name: PYTHONDONTWRITEBYTECODE, value: "1"}, {name: PYTHONUNBUFFERED, value: "1"}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          ports: [{containerPort: 8080}]
+          readinessProbe: {httpGet: {path: /healthz, port: 8080}, periodSeconds: 2}
+          resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+          volumeMounts: [{name: code, mountPath: /app, readOnly: true}]
+      volumes: [{name: code, configMap: {name: demo-code}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: test-client, namespace: mcp-ce-demo}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app.kubernetes.io/name: test-client}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: test-client, app.kubernetes.io/part-of: mcp-ce-demo, demo.run: "__RUN__"}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: main
+          image: python:3.15.3-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d
+          command: [python3, -B, -c, "import time\nwhile True: time.sleep(3600)"]
+          workingDir: /app
+          env: [{name: PYTHONDONTWRITEBYTECODE, value: "1"}, {name: PYTHONUNBUFFERED, value: "1"}]
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+          volumeMounts:
+            - {name: code, mountPath: /app, readOnly: true}
+            - {name: ca, mountPath: /etc/demo-ca, readOnly: true}
+            - {name: creds, mountPath: /etc/demo-client, readOnly: true}
+            - {name: state, mountPath: /state}
+      volumes:
+        - {name: code, configMap: {name: demo-code}}
+        - {name: ca, configMap: {name: demo-ca}}
+        - {name: creds, secret: {secretName: demo-client-secrets, defaultMode: 0440}}
+        - {name: state, emptyDir: {sizeLimit: 1Mi}}
