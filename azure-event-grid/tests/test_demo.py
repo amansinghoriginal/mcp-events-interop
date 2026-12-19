@@ -16,6 +16,19 @@ from event_grid import EventGrid, compare
 
 
 class QueueTests(unittest.TestCase):
+    def test_timeout_then_success_is_not_a_single_post(self):
+        grid = EventGrid("example.invalid", "dummy")
+        grid.send = Mock(side_effect=[TimeoutError(), (200, {}, b"{}")])
+        who = {"principal": "demo", "tenant": "acme"}
+        config = {"sourceBase": "https://mcp.example.com", "cloudevents": [
+            {"principal": "demo", "url": grid.url, "consent": "operator", "bearer": grid.token}]}
+        server = demo.EventsServer(config, grid.observe, sleep=lambda _: None)
+        server.subscribe(who, demo.subscription(grid, {}))
+        deliveries = server.emit("evt_lock", demo.NAME, {"incidentId": "INC-1237", "severity": "P2"})
+        self.assertEqual(len(grid.posts), 1)
+        with self.assertRaisesRegex(RuntimeError, "2 attempts"):
+            demo.check_attempts(deliveries, 1)
+
     @patch("event_grid.time.sleep")
     def test_receiver_access_can_lag_sender_without_republishing(self, sleep):
         grid = EventGrid("example.invalid", "dummy")
@@ -81,7 +94,18 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Switch back"):
                 resources.Trial.load()
 
-    def test_cleanup_after_failed_deployment(self):
+    @patch("demo.shutil.which", return_value="az")
+    @patch("demo.subprocess.run", side_effect=FileNotFoundError)
+    def test_missing_openssl_stops_before_reserving_a_group(self, run, which):
+        with patch.object(demo, "az") as az, patch.object(resources.Trial, "reserve") as reserve:
+            with self.assertRaisesRegex(RuntimeError, "OPENSSL"):
+                demo.main("demo")
+            az.assert_not_called()
+            reserve.assert_not_called()
+
+    @patch("demo.shutil.which", return_value="az")
+    @patch("demo.loopback_tls", return_value=(None, None))
+    def test_cleanup_after_failed_deployment(self, tls, which):
         with patch.object(demo, "az"), patch.object(resources.Trial, "reserve") as reserve:
             trial = reserve.return_value
             trial.deploy.side_effect = RuntimeError("failed provisioning")

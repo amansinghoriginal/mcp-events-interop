@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import ssl
 import subprocess
 import sys
@@ -30,8 +31,24 @@ TYPE = "com.example.incident.created"
 NAME = "incident.created"
 
 
+def loopback_tls():
+    openssl = os.environ.get("OPENSSL", "openssl")
+    with tempfile.TemporaryDirectory() as directory:
+        cert, key = Path(directory) / "local.crt", Path(directory) / "local.key"
+        try:
+            subprocess.run([openssl, "req", "-new", "-x509", "-newkey", "ec",
+                            "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1", "-subj",
+                            "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert],
+                           check=True, capture_output=True, timeout=30)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            return ctx, https_transport(cert)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError("Cannot create the loopback certificate. Set OPENSSL to OpenSSL 3 or 4") from exc
+
+
 @contextmanager
-def mcp(grid):
+def mcp(grid, ctx, send):
     api_key = secrets.token_urlsafe(32)
     principal = "acme/demo-client"
     config = {
@@ -42,16 +59,6 @@ def mcp(grid):
         "sourceBase": "https://mcp.example.com",
     }
     server = EventsServer(config, grid.observe)
-    with tempfile.TemporaryDirectory() as directory:
-        cert, key = Path(directory) / "local.crt", Path(directory) / "local.key"
-        subprocess.run([os.environ.get("OPENSSL", "openssl"), "req", "-new", "-x509", "-newkey", "ec",
-                        "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1", "-subj",
-                        "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", key, "-out", cert],
-                       check=True, capture_output=True, timeout=30)
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(cert, key)
-        send = https_transport(cert)
-
     with QuietServer(("127.0.0.1", 0), make_handler(server, config)) as httpd:
         httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True, do_handshake_on_connect=False)
         thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -135,6 +142,15 @@ def cancel(grid, rpc, args):
                                "delivery": {"url": grid.url, "profile": "cloudevents"}})
 
 
+def check_attempts(deliveries, expected):
+    # A timed-out POST may still have reached the broker. Count sender attempts, not just responses.
+    attempts = sum(d["attempts"] for d in deliveries)
+    require(len(deliveries) == expected and attempts == expected
+            and all(d["attempts"] == 1 and d["statuses"] == [200] for d in deliveries),
+            f"Expected {expected} deliveries with one successful attempt each; "
+            f"observed {len(deliveries)} deliveries and {attempts} attempts")
+
+
 def scenario(grid, server, rpc):
     print("3. P1 and all-incidents subscriptions, repeat, gap and termination", flush=True)
     base = len(grid.posts)
@@ -142,11 +158,13 @@ def scenario(grid, server, rpc):
     a = rpc("events/subscribe", p1)["id"]
     b = rpc("events/subscribe", subscription(grid, {}))["id"]
     require(a != b, "Subscriptions must be distinct")
+    start = len(server.deliveries)
     server.emit("evt_p1", NAME, {"incidentId": "INC-1234", "severity": "P1", "title": "Database pool exhausted"})
     server.emit("evt_p3", NAME, {"incidentId": "INC-1235", "severity": "P3", "title": "Slow page"})
     server.redeliver(b, "evt_p3")
     server.gap(b)
     server.revoke(a)
+    check_attempts(server.deliveries[start:], 6)
     posts = grid.posts[base:]
     require([code for code, _ in posts] == [200] * 6, "Expected six successful direct publishes")
     sent = [body for _, body in posts]
@@ -183,7 +201,8 @@ def redelivery(grid, server, rpc):
     args = {"severity": "P2"}
     sid = rpc("events/subscribe", subscription(grid, args))["id"]
     base = len(grid.posts)
-    server.emit("evt_lock", NAME, {"incidentId": "INC-1237", "severity": "P2"})
+    deliveries = server.emit("evt_lock", NAME, {"incidentId": "INC-1237", "severity": "P2"})
+    check_attempts(deliveries, 1)
     require(len(grid.posts) == base + 1 and grid.posts[-1][0] == 200, "Expected one accepted POST")
     expected = [grid.posts[-1][1]]
     monitor = grid.receive("monitor", expected, settle=False)
@@ -207,8 +226,8 @@ def redelivery(grid, server, rpc):
           "Neither queue returned another event.")
 
 
-def run(grid):
-    with mcp(grid) as (server, rpc):
+def run(grid, ctx, send):
+    with mcp(grid, ctx, send) as (server, rpc):
         capability = rpc("server/discover")["capabilities"]["extensions"][EXT_ID]
         descriptor = next(e for e in rpc("events/list")["events"] if e["name"] == NAME)
         require("cloudevents" in capability["webhookProfiles"] and "webhook" in descriptor["delivery"]
@@ -235,11 +254,13 @@ def main(command):
         raise SystemExit("Usage: python3 demo.py demo|status|down")
     location = os.environ.get("LOCATION", "westus2")
     require(re.fullmatch("[a-z][a-z0-9]+", location), "Use an Azure region identifier, e.g. westus2")
+    require(shutil.which("az"), "Azure CLI (az) not found on PATH")
+    ctx, send = loopback_tls()
     az("bicep", "build", "--file", "main.bicep", "--stdout")
     trial = Trial.reserve()
     try:
         host = trial.deploy(location)
-        run(EventGrid(host, trial.token()))
+        run(EventGrid(host, trial.token()), ctx, send)
     finally:
         trial.down()
     print("PASS: Azure Event Grid experiment and cleanup complete.")

@@ -23,6 +23,7 @@ from common import (CE_GAP_TYPE, CE_STRUCTURED, CE_TERMINATED_TYPE, EXT_ID, PROT
 
 INVALID_PARAMS, NOT_FOUND, FORBIDDEN = -32602, -32023, -32024
 UNSUPPORTED, CALLBACK_ERROR, HEADER_MISMATCH = -32026, -32027, -32020
+UNSUPPORTED_PROTOCOL_VERSION = -32022
 SEVERITIES = ["P1", "P2", "P3", "P4"]
 EVENT_TYPES = {
     "incident.created": {
@@ -202,7 +203,8 @@ class EventsServer:
 
     # ---------------------------------------------------------------- MCP methods
     def discover(self):
-        return {"resultType": "complete", "ttlMs": 0, "supportedVersions": [PROTOCOL_VERSION],
+        return {"resultType": "complete", "ttlMs": 0, "cacheScope": "private",
+                "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": {"extensions": {EXT_ID: {
                     "listChanged": False,
                     # PROPOSED (ext-events#35), server-wide for every webhook event type. Omitting
@@ -633,8 +635,12 @@ def make_handler(server, cfg):
                 self.send_json(400, {"jsonrpc": "2.0", "id": rid,
                                      "error": {"code": HEADER_MISMATCH, "message": f"Header mismatch: {what}"}})
             meta_ver = (params.get("_meta") or {}).get("io.modelcontextprotocol/protocolVersion")
-            if h.get("mcp-protocol-version") != PROTOCOL_VERSION or meta_ver != PROTOCOL_VERSION:
+            if not meta_ver or h.get("mcp-protocol-version") != meta_ver:
                 return mismatch("MCP-Protocol-Version")
+            if meta_ver != PROTOCOL_VERSION:
+                error = RpcError(UNSUPPORTED_PROTOCOL_VERSION, "Unsupported protocol version",
+                                 {"supported": [PROTOCOL_VERSION], "requested": meta_ver})
+                return self.send_json(400, {"jsonrpc": "2.0", "id": rid, "error": error.to_json()})
             if h.get("mcp-method") != method:
                 return mismatch("Mcp-Method")
             if method in ("events/subscribe", "events/unsubscribe") and h.get("mcp-name") != params.get("name"):

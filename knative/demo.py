@@ -363,9 +363,6 @@ def pki(r, run_dir, run_id):
                 f"subjectAltName = DNS:{SVC(n)},DNS:{n}.{NS}.svc"]
     write_private(WORK / "run" / "openssl.cnf", "\n".join(cnf) + "\n")
     c = str(WORK / "run" / "openssl.cnf")
-    ver = r.run([ossl, "version"]).stdout
-    if not re.match(r"OpenSSL [34]\.", ver):
-        die(f"OpenSSL 3.x/4.x required (found: {ver.strip()}); set OPENSSL=/path/to/openssl")
     d = lambda f: str(run_dir / f)  # noqa: E731
     r.run([ossl, "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", d("ca.key")])
     r.run([ossl, "req", "-new", "-x509", "-key", d("ca.key"), "-out", d("ca.crt"), "-days", "7", "-sha256",
@@ -650,18 +647,22 @@ def run_demo(r, run_id, show=None):
 
 # ------------------------------------------------------------------------------ commands
 
-def preflight_tools():
-    for tool in ("docker", "k3d", "kubectl", "curl", os.environ.get("OPENSSL", "openssl")):
+def require_tools(*tools):
+    for tool in tools:
         if not shutil.which(tool):
             die(f"required tool not found on PATH: {tool}")
 
 
 def cmd_demo(mode="demo"):
     t0 = time.time()
-    preflight_tools()
+    ossl = os.environ.get("OPENSSL", "openssl")
+    require_tools("docker", "k3d", "kubectl", "curl", ossl)
     ensure_work()
     docker_host = discover_docker_host()
     r = Runner(docker_host)
+    ver = r.run([ossl, "version"]).stdout
+    if not re.match(r"OpenSSL [34]\.", ver):
+        die(f"OpenSSL 3.x/4.x required (found: {ver.strip()}); set OPENSSL=/path/to/openssl")
     kv = r.k3d("version").stdout
     if "v5.9.0" not in kv:
         say("warning: tested with k3d v5.9.0")
@@ -731,7 +732,7 @@ def cmd_down():
     if not st:
         say("no cluster recorded for this workspace; nothing deleted (./.work, if present, is left as is)")
         return
-    preflight_tools()
+    require_tools("docker", "k3d")
     ensure_work()
     docker_host = discover_docker_host()
     if st.get("docker_host") != docker_host:

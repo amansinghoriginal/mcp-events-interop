@@ -517,8 +517,9 @@ class HttpLayer(unittest.TestCase):
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         self.addCleanup(httpd.shutdown)
 
-        def call(method, params, token="api-tok", name=None, version="2026-07-28"):
-            params = dict(params, _meta={"io.modelcontextprotocol/protocolVersion": "2026-07-28"})
+        def call(method, params, token="api-tok", name=None, version="2026-07-28", meta_version="2026-07-28"):
+            params = dict(params, _meta={"io.modelcontextprotocol/protocolVersion": meta_version,
+                                         "io.modelcontextprotocol/clientCapabilities": {}})
             h = {"Content-Type": "application/json", "MCP-Protocol-Version": version, "Mcp-Method": method}
             if name is not None:
                 h["Mcp-Name"] = name
@@ -532,9 +533,16 @@ class HttpLayer(unittest.TestCase):
             return out
         st, body = call("server/discover", {})
         self.assertEqual((st, body["id"], body["result"]["resultType"]), (200, 7, "complete"))
+        self.assertEqual((body["result"]["cacheScope"], body["result"]["ttlMs"]), ("private", 0))
+        requested = "2099-01-01"
+        st, unsupported = call("server/discover", {}, version=requested, meta_version=requested)
+        self.assertEqual((st, unsupported["error"]["code"]), (400, -32022))
+        self.assertEqual(unsupported["error"]["data"],
+                         {"requested": requested, "supported": body["result"]["supportedVersions"]})
         p = params(GW, profile="cloudevents")
         self.assertEqual(call("events/subscribe", p, name="other")[1]["error"]["code"], -32020)
-        self.assertEqual(call("events/subscribe", p, version="2025-11-25", name="incident.created")[0], 400)
+        st, mismatch = call("events/subscribe", p, version="2025-11-25", name="incident.created")
+        self.assertEqual((st, mismatch["error"]["code"]), (400, -32020))
         st, body = call("events/subscribe", p, token=None, name="incident.created")
         self.assertEqual((st, body["error"]["code"]), (403, -32024))
         st, body = call("events/subscribe", p, token="API-TOK", name="incident.created")

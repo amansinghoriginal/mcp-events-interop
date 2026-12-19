@@ -14,7 +14,7 @@ The change removes an MCP-specific service, not the gateway, authorization, endp
 
 ## Run it
 
-From this directory, with Docker running:
+Bare `make` prints help. To run the walkthrough from this directory, start your container runtime first:
 
 ```sh
 make prepare   # Before screen sharing: create a local cluster, install Knative, deploy fresh pods
@@ -33,7 +33,14 @@ make down      # Remove this demo's cluster and private local state
 | `make test` | Run the Python fixtures without Docker. One test opens an ephemeral loopback port. |
 | `make status` | Verify ownership and print the cluster-specific `kubectl` command, or report no recorded cluster. |
 
-**Prerequisites:** Python 3.9+ (standard library), Docker with a local Unix socket, k3d, kubectl, OpenSSL 3 or 4, curl and make. Tested on Apple Silicon with Docker Desktop, k3d 5.9.0 and kubectl 1.36.1. If `openssl version` reports LibreSSL, set `OPENSSL` to the path of an OpenSSL executable. Allow a few minutes for initial image downloads. No cloud account, registry credentials, Helm, Knative Serving or local image build is required.
+**Prerequisites:** Python 3.9+ (standard library), the Docker CLI with a local Docker-compatible Unix socket, k3d, kubectl, OpenSSL 3 or 4, curl and make. Tested on Apple Silicon with Docker Desktop and with Podman, using k3d 5.9.0 and kubectl 1.36.1. If `openssl version` reports LibreSSL, set `OPENSSL` to the path of an OpenSSL executable. Allow a few minutes for initial image downloads. No cloud account, registry credentials, Helm, Knative Serving or local image build is required.
+
+**Podman on macOS:** [k3d's Podman support](https://k3d.io/stable/usage/advanced/podman/) is experimental. This demo also ran on Podman 6.2.1 with a rootful Linux VM, 4 CPUs and 8 GiB RAM. With your machine running, replace `MACHINE` below with its name. Use the same shell for setup, the demo and teardown. This selects the socket for this shell only; the driver still uses the `docker` CLI.
+
+```sh
+socket=$(podman machine inspect MACHINE --format '{{.ConnectionInfo.PodmanSocket.Path}}') &&
+  test -S "$socket" && export DOCKER_HOST="unix://$socket"
+```
 
 ## Topology
 
@@ -83,7 +90,7 @@ Run `make status` and copy the printed `kubectl` command **including its kubecon
 
 The cluster API binds only to loopback. The driver never switches the default Kubernetes context. It checks the cluster's random owner label and Docker endpoint before reuse or teardown. `.work/` is private and ignored by Git. It contains the kubeconfig, cached manifests and local runtime state. Do not share it. Certificates and bearer tokens are generated for each deployment. The source tree contains no live credentials.
 
-If setup is interrupted, run `make down` before retrying. If ownership checks fail, stop and inspect the recorded Docker context and cluster rather than deleting resources by name. If downloads fail, check access to GitHub and the image registries; do not bypass the manifest hashes. Teardown does not prune Docker's image cache.
+If setup is interrupted, run `make down` before retrying. Cleanup needs Python, make, Docker and k3d, not OpenSSL, curl or kubectl. If ownership checks fail, stop and inspect the recorded Docker context and cluster rather than deleting resources by name. If downloads fail, check access to GitHub and the image registries; do not bypass the manifest hashes. Teardown does not prune Docker's image cache.
 
 ## Limits
 

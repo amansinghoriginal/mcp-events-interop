@@ -1,6 +1,6 @@
 # MCP webhooks directly into Azure Event Grid
 
-Can the same MCP sender that works with Knative publish incidents and subscription notices to a managed broker without a custom adapter? This experiment runs the [Knative demo's MCP server](../knative/app/mcp_server.py) locally and sends individual structured CloudEvents directly to an Azure Event Grid **Standard namespace topic**. It uses the [proposed opt-in webhook profile](https://github.com/modelcontextprotocol/ext-events/pull/35), not an official MCP SDK.
+Can the same MCP sender that works with Knative publish incidents and subscription notices to a managed broker without a custom adapter? This experiment runs the [Knative demo's MCP server](../knative/app/mcp_server.py) locally and sends individual structured CloudEvents directly to an Azure Event Grid **Standard namespace topic**. It uses the [proposed opt-in webhook profile](https://github.com/modelcontextprotocol/ext-events/pull/35) ([tested revision](https://github.com/modelcontextprotocol/ext-events/blob/c1e2f40e78a563dd93718d19142abb224c6b127f/specification/beta/events/events.mdx#L667-L762)), not an official MCP SDK.
 
 ```text
 Local MCP server              Azure Event Grid                    Local readers
@@ -23,6 +23,8 @@ Arrows show data flow. The server publishes to Azure, not to a gateway or transl
 ## Run
 
 **Cost:** This uses a real, billable namespace with one throughput unit. [Event Grid Standard pricing](https://azure.microsoft.com/en-us/pricing/details/event-grid/) includes time-based capacity charges even while idle, plus any billable operations. No Container Apps, registry, storage account or monitoring workspace is provisioned.
+
+Bare `make` prints help. Only `make demo` provisions resources. The runner prepares its temporary loopback certificate and compiles the Bicep template before creating the group.
 
 ```sh
 cd azure-event-grid
@@ -68,7 +70,7 @@ The [local driver](demo.py) makes JSON-RPC calls over loopback HTTPS for discove
 | Termination on P1-only | 1 | 0 | 1 |
 | **Total** | **6** | **4** | **6** |
 
-The experiment requires six HTTP 200 responses, waits 15 seconds without polling either queue, then compares all ten event objects with what was sent. The [pull reader](event_grid.py) checks parsed JSON including extension values and duplicate counts, not property order or raw bytes. Each batch is acknowledged after comparison. The client then analyzes the captured occurrences before the notices; this is not a delivery ordering guarantee.
+The experiment requires one sender attempt and one HTTP 200 per delivery. A timeout followed by a successful retry fails this check. The deliberate P3 repeat is a separate send. After 15 seconds without polling either queue, the [pull reader](event_grid.py) compares all ten received event objects with what was sent, including extension values and duplicate counts, not property order or raw bytes. Each batch is acknowledged after comparison. The client then analyzes the captured occurrences before the notices; this is not a delivery ordering guarantee.
 
 The two P1 copies have the same `(source, id)` but different subscription IDs and cursors. Both must be processed. Only the repeated P3 delivery is ignored. The gap cursor comes from `data.cursor` and is used to refresh the surviving subscription. Neither notice carries `mcpcursor`.
 
